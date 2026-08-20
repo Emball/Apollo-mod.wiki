@@ -153,3 +153,19 @@ The `freq_MAE` spectral loss originally penalized all frequency bins equally. A 
 ### `reverse_sign` tensor registered as module buffer
 
 In `apollo.py`, the complex-domain sign-flip tensor was constructed from a numpy array on every forward pass and moved to the current device. It is now a registered buffer, initialized once at construction time and automatically moved with the model.
+
+### Perceptual validation metrics added
+
+SI-SDR measures mathematical waveform fidelity but has low correlation with perceived audio quality in generative restoration tasks. Two additional metrics are now computed alongside SI-SDR during every val run and logged to TensorBoard:
+
+**Multi-scale log-STFT loss (`msstft`):** Computes the L1 distance between the log-magnitude spectrograms of the restored output and the HQ reference across three STFT scales (2048, 1024, 512 samples). Log-magnitude approximates how human hearing weights frequency content, making this more perceptually relevant than SI-SDR for audio quality assessment. Lower is better.
+
+**Spectral flatness ratio (`sfr`):** Computes the ratio of spectral flatness (geometric mean / arithmetic mean of the power spectrum) in the 8–22 kHz band between the restored output and the HQ reference. Noise has high spectral flatness (energy spread evenly), musical content has low flatness (energy concentrated at harmonics). A rising SFR above ~1.05 indicates the model is injecting noise into the high frequencies rather than reconstructing content — an early warning of overfitting before it appears in SI-SDR numbers.
+
+All three metrics appear together in the console after each val run:
+
+```
+ [val] sisdr=-25.341  msstft=0.3421  sfr=0.9912  (42.3s)
+```
+
+SI-SDR remains the metric used for checkpoint selection and early stopping. The perceptual metrics are observational signals for training monitoring.
