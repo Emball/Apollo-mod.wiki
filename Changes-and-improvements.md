@@ -117,3 +117,23 @@ The following had no callers anywhere in the codebase and were removed: `RMVN` c
 ### `matrix.py` EPS argument wired up
 
 `MultiSrcNegSDR` accepted an `EPS` constructor argument but ignored it, always using a hardcoded value internally. The argument now propagates correctly.
+
+### LAME auto-detection removed
+
+The original fork attempted to automatically detect and compensate for MP3 encoder delay by reading LAME header metadata via `mutagen`. This was unreliable and added a dependency. It is now replaced by a simple fixed offset: set `align_data` to an integer sample count in your config, or `false` to disable. iTunes-encoded MP3s consistently use a 1057-sample delay.
+
+---
+
+## Training Monitor
+
+### Custom step printer replaces TQDM
+
+TQDM is disabled. A custom `StepPrinter` callback prints one line per training batch with wall-clock measured it/s. Val time is excluded from the rate calculation so the number stays accurate before and after val runs. On resume mid-epoch, the timer starts fresh from the first batch of the new session, so inflated rates from PL restoring a mid-epoch position are no longer reported.
+
+### Validation evaluation set is now fixed and stratified
+
+Previously the val dataloader shuffled every run, meaning the loss was computed on a different random sample of chunks each time — introducing run-to-run variance that made it difficult to compare checkpoints. The val evaluation set is now locked after the first val run. Chunk selection is stratified by song (equal chunks per song, and by extension equal bit rate coverage). The locked indices are persisted in the checkpoint and restored on resume, so the same fixed set is used for the entire duration of training. Any change in val loss is purely the model changing, not sampling variance.
+
+### Val audio output is now LQ/HQ/Restored triplets
+
+Previously only the restored output was saved. Each val run now saves three files per reference chunk: `SongName_LQ.wav`, `SongName_HQ.wav`, and `SongName_Restored.wav`. Reference chunks are loaded directly from disk rather than relying on the val dataloader shuffle to happen to draw them, so triplets are guaranteed every val run.
