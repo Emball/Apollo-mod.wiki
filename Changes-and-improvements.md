@@ -137,3 +137,19 @@ Previously the val dataloader shuffled every run, meaning the loss was computed 
 ### Val audio output is now LQ/HQ/Restored triplets
 
 Previously only the restored output was saved. Each val run now saves three files per reference chunk: `SongName_LQ.wav`, `SongName_HQ.wav`, and `SongName_Restored.wav`. Reference chunks are loaded directly from disk rather than relying on the val dataloader shuffle to happen to draw them, so triplets are guaranteed every val run.
+
+---
+
+## Model Quality
+
+### Discriminator frequency window weighting
+
+The original discriminator averaged outputs equally across all 7 frequency windows (32, 64, 128, 256, 512, 1024, 2048 samples). Smaller windows resolve higher frequencies and short transients better but produce noisier gradients. A set of inverse-proportional weights is now applied — smaller windows receive higher weight — so the discriminator loss is more sensitive to high-frequency detail and transient accuracy.
+
+### High frequency boost in generator spectral loss
+
+The `freq_MAE` spectral loss originally penalized all frequency bins equally. A configurable `hf_boost` multiplier now applies extra penalty to bins above a threshold ratio of the Nyquist frequency. With the default `hf_boost: 1.5`, the upper half of each STFT's frequency range is penalized 1.5x more heavily than the lower half. This counteracts the natural energy bias of audio toward low frequencies and encourages the model to prioritize reconstruction of high frequency content that is most audible as compression artifacts. Both `hf_boost` and `hf_threshold_ratio` are configurable per-run in the yaml config.
+
+### `reverse_sign` tensor registered as module buffer
+
+In `apollo.py`, the complex-domain sign-flip tensor was constructed from a numpy array on every forward pass and moved to the current device. It is now a registered buffer, initialized once at construction time and automatically moved with the model.
