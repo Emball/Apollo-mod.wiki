@@ -58,6 +58,10 @@ The original codebase checked only for the existence of chunk files to decide wh
 
 After `stereo_alternation` augmentation, the model outputs a `(B, 1, T)` mono tensor. The discriminator was asserting `nch == self.nch` (2) and crashing. It now uses `.expand()` to broadcast mono input to the expected channel count before processing.
 
+### Val audio chunk instability fixed
+
+The rotation system picked a random chunk from the locked fixed-index pool for a given song on *every* val run, rather than once. This meant a saved file with the same song-derived filename could contain a completely different audio segment from one val run to the next, making it impossible to meaningfully compare a song's restoration quality across steps — and raised the question of whether the wrong chunks were silently being compared during metric computation as well. One specific non-silent chunk per song is now locked exactly once, at the point the rotation schedule is first built (`_lock_val_refs`), and stored in `_val_locked_refs`. Every subsequent val run for that song loads the exact same chunk. The locked refs are persisted in the checkpoint and restored on resume.
+
 ---
 
 ## Inference
@@ -89,6 +93,10 @@ Apollo processes one channel at a time. The original codebase handled this by pi
 ### Augmentation renamed
 
 The `mono_channel` augmentation key was renamed to `stereo_alternation` to accurately reflect what it does. The previous name described the output format rather than the behavior.
+
+### Val audio config key renamed
+
+The `val_audio_pairs` config key was renamed to `val_songs`. The old name implied a pair count; the value actually controls the number of *songs* covered per val audio save, one stable chunk each. Old configs using `val_audio_pairs` still work — `train.py` falls back to it if `val_songs` is absent.
 
 ---
 
@@ -140,15 +148,37 @@ Previously only the restored output was saved. Each val run now saves three file
 
 ---
 
+## Checkpointing
+
+### Weighted checkpoint ranking
+
+Checkpoint filenames are prefixed with `[N]-` by the `RankBadger` callback after every save, where `[1]` identifies the currently-best checkpoint on disk. This previously ranked purely by SI-SDR (equivalent to Lightning's `val_loss`), which is architecture-inherent noisy and correlates weakly with perceived restoration quality on its own. Ranking now uses a weighted composite of all four val metrics:
+
+| Metric | Weight |
+|---|---|
+| `msstft` | 0.40 |
+| `hfmae` | 0.35 |
+| `sfr` | 0.15 |
+| `sisdr` | 0.10 |
+
+Each metric is min-max normalized across the current set of checkpoints in the run directory (0 = best in that set, 1 = worst), oriented so lower-is-better after normalization — SI-SDR is inverted since higher raw SI-SDR is the desirable direction. The weighted sum of normalized scores determines rank; rank 1 = lowest composite score. `save_top_k: -1` is enforced so every checkpoint is kept and available for ranking. Runs in a background thread on every save.
+
+---
+
 ## Model Quality
 
 ### Discriminator frequency window weighting
 
 The original discriminator averaged outputs equally across all 7 frequency windows (32, 64, 128, 256, 512, 1024, 2048 samples). Smaller windows resolve higher frequencies and short transients better but produce noisier gradients. A set of inverse-proportional weights is now applied — smaller windows receive higher weight — so the discriminator loss is more sensitive to high-frequency detail and transient accuracy.
 
-### High frequency boost in generator spectral loss
+### Frequency band weighting in generator spectral loss
 
-The `freq_MAE` spectral loss originally penalized all frequency bins equally. A configurable `hf_boost` multiplier now applies extra penalty to bins above a threshold ratio of the Nyquist frequency. With the default `hf_boost: 1.5`, the upper half of each STFT's frequency range is penalized 1.5x more heavily than the lower half. This counteracts the natural energy bias of audio toward low frequencies and encourages the model to prioritize reconstruction of high frequency content that is most audible as compression artifacts. Both `hf_boost` and `hf_threshold_ratio` are configurable per-run in the yaml config.
+The `freq_MAE` spectral loss originally penalized all frequency bins equally. This was first replaced by a flat `hf_boost` multiplier applying extra penalty above a threshold ratio of Nyquist, then superseded by a configurable weighting curve in `MultiFrequencyGenLoss` that targets a specific band rather than a flat high/low split. Two shapes are supported via `band_weight_shape`:
+
+- **`gaussian`** (default) — a raised gaussian penalty peaking at `band_weight_center_hz` with width `band_weight_sigma_hz`, scaled by `band_weight_gain`.
+- **`trapezoid`** — a flat-topped penalty between `band_weight_lo_hz` and `band_weight_hi_hz`, with a soft ramp of width `band_weight_ramp_hz` at each edge. Useful for targeting a specific transition band (e.g. an MP3 encoder's rolloff region) rather than a single center frequency.
+
+`band_weight_gain: 0` disables weighting entirely (flat loss). `hf_boost` and `hf_threshold_ratio` are still accepted in configs for back-compat but are ignored by the current implementation.
 
 ### `reverse_sign` tensor registered as module buffer
 
@@ -156,16 +186,18 @@ In `apollo.py`, the complex-domain sign-flip tensor was constructed from a numpy
 
 ### Perceptual validation metrics added
 
-SI-SDR measures mathematical waveform fidelity but has low correlation with perceived audio quality in generative restoration tasks. Two additional metrics are now computed alongside SI-SDR during every val run and logged to TensorBoard:
+SI-SDR measures mathematical waveform fidelity but has low correlation with perceived audio quality in generative restoration tasks. Three additional metrics are now computed alongside SI-SDR during every val run and logged to TensorBoard:
 
 **Multi-scale log-STFT loss (`msstft`):** Computes the L1 distance between the log-magnitude spectrograms of the restored output and the HQ reference across three STFT scales (2048, 1024, 512 samples). Log-magnitude approximates how human hearing weights frequency content, making this more perceptually relevant than SI-SDR for audio quality assessment. Lower is better.
 
 **Spectral flatness ratio (`sfr`):** Computes the ratio of spectral flatness (geometric mean / arithmetic mean of the power spectrum) in the 8–22 kHz band between the restored output and the HQ reference. Noise has high spectral flatness (energy spread evenly), musical content has low flatness (energy concentrated at harmonics). A rising SFR above ~1.05 indicates the model is injecting noise into the high frequencies rather than reconstructing content — an early warning of overfitting before it appears in SI-SDR numbers.
 
-All three metrics appear together in the console after each val run:
+**High-frequency band mean absolute error (`hfmae`):** Mean absolute log-magnitude error in the 13–19 kHz transition band specifically — the region where MP3/AAC encoders typically apply their rolloff. This is the primary signal for fine-tuning runs targeting a specific lossy-encoder artifact, since it isolates error in exactly the band the model is being trained to reconstruct.
+
+All four metrics appear together in the console after each val run, ordered by relevance rather than computation order — `msstft`, `sfr`, `hfmae` first, `sisdr` last:
 
 ```
- [val] sisdr=-25.341  msstft=0.3421  sfr=0.9912  (42.3s)
+[val] msstft=0.3421  sfr=0.9912  hfmae=0.6134  sisdr=-25.341  (42.3s)
 ```
 
-SI-SDR remains the metric used for checkpoint selection and early stopping. The perceptual metrics are observational signals for training monitoring.
+Checkpoint selection for the Lightning `ModelCheckpoint` callback still monitors `val_loss` (sisdr) since it needs a single scalar to trigger saves. Checkpoint *ranking* — the `[N]-` prefix used to identify the best run — is a separate step, see "Weighted checkpoint ranking" below. SI-SDR is noisy and architecture-inherent (some variance is expected regardless of model quality), so it's treated as a minor signal rather than the primary one for judging checkpoint quality.
