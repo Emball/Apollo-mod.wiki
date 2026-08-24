@@ -26,9 +26,29 @@ PyTorch Lightning's `on_epoch=True` logging parameter caches GPU tensors across 
 
 The training DataLoader now uses `persistent_workers=True` (workers survive across epochs rather than being torn down and respawned) and `prefetch_factor=2` (disk I/O overlaps with GPU compute).
 
+### AdamW8bit support
+
+The optimizer block now supports `adamw_8bit` via `bitsandbytes`, cutting optimizer VRAM usage by ~75% with no measurable impact on quality for this task. Fallback to 32-bit AdamW if `bitsandbytes` is not installed.
+
 ---
 
 ## Correctness
+
+### TF32 disabled for GAN training
+
+TF32 (enabled by default on Ampere+ GPUs) sacrifices ~0.1% numerical precision for ~10-20% speed. GAN loss landscapes — especially discriminator gradients on spectral data — are sensitive to accumulated numerical error. This manifests as instability in the generator/discriminator equilibrium, particularly on fragile or synthetic degradation types. `torch.set_float32_matmul_precision("highest")` and `allow_tf32=False` are now enforced regardless of config. The `tf32` config key is kept for back-compat but ignored.
+
+### Training step structure restored
+
+The training step originally followed a two-pass structure: discriminator update first (on detached generator output), then generator update with a fresh discriminator forward on live output. A later refactor reordered this to generator forward → discriminator update → generator loss, reusing the discriminator's `targets_feature_maps` from the first pass. The feature matching loss was receiving stale feature maps from a forward pass where discriminator parameters were still trainable, then frozen, then reused — a different computational graph than intended. The original order is restored: discriminator update first (`output.detach()`), then generator update with a fresh discriminator forward (live `output`, fresh feature maps). This also allows `requires_grad_(False)` to correctly freeze the discriminator during the generator step.
+
+### AMP handling restored to Lightning's precision plugin
+
+Manual `torch.amp.autocast` wrapping was removed; Lightning's `precision_plugin` now manages mixed precision transparently. This prevents interactions between manual AMP context and Lightning's scaler, and eliminates the need for manual scaler unscale before gradient clipping. Gradient clipping now uses `scaler.unscale_(optimizer)` + `torch.nn.utils.clip_grad_norm_()` directly, rather than `self.clip_gradients()` which calls `unscale_()` internally and caused double-unscale crashes.
+
+### Gradient checkpointing scoped to BSNet only
+
+The original implementation applied gradient checkpointing to the `FrequencyDiscriminator` in addition to `BSNet`. This caused two problems: the discriminator was being run twice per call (once under `torch.checkpoint` for backward recomputation, and once under `torch.no_grad()` for feature map harvesting), and the feature-matching loss was receiving no discriminator gradients since the harvesting pass had gradients disabled. Checkpointing is now applied to BSNet layers only.
 
 ### Scheduler double-step on resume fixed
 
@@ -62,6 +82,14 @@ After `stereo_alternation` augmentation, the model outputs a `(B, 1, T)` mono te
 
 The rotation system picked a random chunk from the locked fixed-index pool for a given song on *every* val run, rather than once. This meant a saved file with the same song-derived filename could contain a completely different audio segment from one val run to the next, making it impossible to meaningfully compare a song's restoration quality across steps — and raised the question of whether the wrong chunks were silently being compared during metric computation as well. One specific non-silent chunk per song is now locked exactly once, at the point the rotation schedule is first built (`_lock_val_refs`), and stored in `_val_locked_refs`. Every subsequent val run for that song loads the exact same chunk. The locked refs are persisted in the checkpoint and restored on resume.
 
+### Checkpoint key prefix remapping
+
+Lightning checkpoints from this fork expect keys prefixed with `audio_model.` and `discriminator.`. Checkpoints from upstream or older forks have bare keys (`BN.0.0.weight`, `net.0.band_net.cos_freq`). `train.py` now detects bare state dicts and remaps keys to the expected prefixes before loading.
+
+### Missing `pytorch-lightning_version` key injection
+
+Checkpoints saved outside Lightning's standard trainer loop (e.g., manual `torch.save` from upstream) lack the `pytorch-lightning_version` key that Lightning's migration utility expects. `train.py` now injects the current PL version if the key is missing.
+
 ---
 
 ## Inference
@@ -82,6 +110,15 @@ Previously, `--conf_dir` would unconditionally overwrite any CLI arguments with 
 
 Input audio is normalized by peak amplitude before chunked inference and rescaled back after. This matches the normalization applied during training preprocessing and ensures hot MP3 transients that decode above 1.0 are handled correctly rather than being silently clipped. Output is 32-bit float WAV with no integer ceiling.
 
+### Spectral merge engine (`_spectral_merge`)
+
+A new inference-time blending engine operates in the STFT domain (4096-point Hann window, overlap-add) to combine the original input and enhanced output at the frequency-bin level. Five blend modes per band: `max_fft` (bin-wise maximum magnitude), `min_fft`, `avg`, `original`, and `enhanced`. Each band has a `weight` (0-1) blending between the mode result and pure enhanced. Phase always comes from the enhanced output; only magnitude is blended. This enables:
+- **Low-end preservation** — `max_fft` below ~700 Hz prevents Apollo from degrading low-end content
+- **Transition band blending** — `avg` in the 15-22kHz MP3 rolloff zone balances codec restoration with model quality
+- **Auxiliary checkpoint routing** — run a second checkpoint and blend its output into specific bands (e.g., stfl2 for HF, stfl for low-mid)
+
+Command-line interface: `--low_end_preserve`, `--low_end_hz`, `--ensemble` (JSON band spec), `--aux_weights`, `--aux_conf_dir`, `--aux_ensemble`. TUI inference screen includes an ensemble picker offering no ensemble, low-end preserve, low-end + transition blend preset, and custom JSON input.
+
 ---
 
 ## Data Pipeline
@@ -93,6 +130,10 @@ Apollo processes one channel at a time. The original codebase handled this by pi
 ### Augmentation renamed
 
 The `mono_channel` augmentation key was renamed to `stereo_alternation` to accurately reflect what it does. The previous name described the output format rather than the behavior.
+
+### Noise augmentation disabled by default in stfl configs
+
+Empirical testing showed that noise augmentation (`sigma=0.002`) on top of synthetic WMA→MP3 degradation polluted the discriminator's gradient signal, causing monotonic metric regression from step 1. For clean/consistent degradation (real iTunes MP3s), noise augmentation is safe. The default stfl config now has `noise.enabled: false`. A note in the config reference explains the tradeoff.
 
 ### Val audio config key renamed
 
@@ -130,6 +171,10 @@ The following had no callers anywhere in the codebase and were removed: `RMVN` c
 
 The original fork attempted to automatically detect and compensate for MP3 encoder delay by reading LAME header metadata via `mutagen`. This was unreliable and added a dependency. It is now replaced by a simple fixed offset: set `align_data` to an integer sample count in your config, or `false` to disable. iTunes-encoded MP3s consistently use a 1057-sample delay.
 
+### `test.py` and `eval_checkpoints.py` removed
+
+Both were superseded by `evaluate.py` — a unified TUI screen and standalone evaluator that reads metrics from checkpoint filenames, runs inference only for missing metrics, and includes optional VISQOL scoring. SDR was added to live training metrics; VISQOL runs offline in evaluate.py only.
+
 ---
 
 ## Training Monitor
@@ -137,6 +182,10 @@ The original fork attempted to automatically detect and compensate for MP3 encod
 ### Custom step printer replaces TQDM
 
 TQDM is disabled. A custom `StepPrinter` callback prints one line per training batch with wall-clock measured it/s. Val time is excluded from the rate calculation so the number stays accurate before and after val runs. On resume mid-epoch, the timer starts fresh from the first batch of the new session, so inflated rates from PL restoring a mid-epoch position are no longer reported.
+
+### Console metric order reflects perceptual relevance
+
+Console output orders metrics by perceptual relevance to the restoration task: `msstft`, `sfr`, `hfmae`, `sdr`, then `sisdr`. SI-SDR is the noisiest and least perceptually meaningful signal, so it's shown last.
 
 ### Validation evaluation set is now fixed and stratified
 
@@ -146,22 +195,43 @@ Previously the val dataloader shuffled every run, meaning the loss was computed 
 
 Previously only the restored output was saved. Each val run now saves three files per reference chunk: `SongName_LQ.wav`, `SongName_HQ.wav`, and `SongName_Restored.wav`. Reference chunks are loaded directly from disk rather than relying on the val dataloader shuffle to happen to draw them, so triplets are guaranteed every val run.
 
+### `val_composite` replaces `val_loss` for checkpoint monitoring
+
+Lightning's `ModelCheckpoint` and `EarlyStopping` now monitor `val_composite` (weighted perceptual composite) rather than `val_loss` (sisdr). The composite weights: `msstft=0.40`, `hfmae=0.35`, `sfr=0.15`, `sisdr=0.10`. This ensures checkpoints are saved and early stopping triggers based on perceptual quality, not noisy SI-SDR alone.
+
+### SDR added to live metrics
+
+Signal-to-Distortion Ratio (SDR) — cheaper and less noisy than SI-SDR — is now computed alongside the other four val metrics and logged as `val_sdr`. It appears in the console and in checkpoint filenames. RankBadger includes it as a 5% tiebreaker.
+
 ---
 
 ## Checkpointing
 
 ### Weighted checkpoint ranking
 
-Checkpoint filenames are prefixed with `[N]-` by the `RankBadger` callback after every save, where `[1]` identifies the currently-best checkpoint on disk. This previously ranked purely by SI-SDR (equivalent to Lightning's `val_loss`), which is architecture-inherent noisy and correlates weakly with perceived restoration quality on its own. Ranking now uses a weighted composite of all four val metrics:
+Checkpoint filenames are prefixed with `[N]-` by the `RankBadger` callback after every save, where `[1]` identifies the currently-best checkpoint on disk. This previously ranked purely by SI-SDR (equivalent to Lightning's `val_loss`), which is architecture-inherent noisy and correlates weakly with perceived restoration quality on its own. Ranking now uses a weighted composite of five val metrics:
 
 | Metric | Weight |
 |---|---|
 | `msstft` | 0.40 |
-| `hfmae` | 0.35 |
+| `hfmae` | 0.30 |
 | `sfr` | 0.15 |
 | `sisdr` | 0.10 |
+| `sdr` | 0.05 |
 
 Each metric is min-max normalized across the current set of checkpoints in the run directory (0 = best in that set, 1 = worst), oriented so lower-is-better after normalization — SI-SDR is inverted since higher raw SI-SDR is the desirable direction. The weighted sum of normalized scores determines rank; rank 1 = lowest composite score. `save_top_k: -1` is enforced so every checkpoint is kept and available for ranking. Runs in a background thread on every save.
+
+### Checkpoint filename includes all metrics
+
+Filenames now include `val_loss` (sisdr), `val_msstft`, `val_sfr`, `val_hfmae`, and `val_sdr`. `evaluate.py` reads these directly from the filename, avoiding unnecessary model loads for metrics already computed.
+
+### Separate offline evaluator (`evaluate.py`)
+
+`test.py` and `eval_checkpoints.py` were removed. `evaluate.py` is a unified TUI screen and standalone CLI tool that:
+- Reads msstft/sfr/hfmae/sdr/sisdr directly from checkpoint filenames
+- Only runs inference for missing metrics
+- Adds VISQOL scoring (requires `pip install pyvisqol`) — cached in `.eval_cache.json`
+- Ranking weights separate from RankBadger: `visqol=0.40, hfmae=0.25, msstft=0.20, sfr=0.10, sdr=0.05`
 
 ---
 
@@ -190,14 +260,29 @@ SI-SDR measures mathematical waveform fidelity but has low correlation with perc
 
 **Multi-scale log-STFT loss (`msstft`):** Computes the L1 distance between the log-magnitude spectrograms of the restored output and the HQ reference across three STFT scales (2048, 1024, 512 samples). Log-magnitude approximates how human hearing weights frequency content, making this more perceptually relevant than SI-SDR for audio quality assessment. Lower is better.
 
-**Spectral flatness ratio (`sfr`):** Computes the ratio of spectral flatness (geometric mean / arithmetic mean of the power spectrum) in the 8–22 kHz band between the restored output and the HQ reference. Noise has high spectral flatness (energy spread evenly), musical content has low flatness (energy concentrated at harmonics). A rising SFR above ~1.05 indicates the model is injecting noise into the high frequencies rather than reconstructing content — an early warning of overfitting before it appears in SI-SDR numbers.
+**Spectral flatness ratio (`sfr`):** Computes the ratio of spectral flatness (geometric mean / arithmetic mean of the power spectrum) in the 8–22 kHz band between the restored output and the HQ reference. Noise has high spectral flatness (energy spread evenly), musical content has low flatness (energy concentrated at harmonics). A rising SFR above ~1.05 indicates the model is injecting noise into the high frequencies rather than reconstructing content — an early warning of overfitting before it appears in SI-SDR numbers. For restoration tasks where the model is genuinely reconstructing destroyed HF content, SFR is expected to rise; look for plateauing rather than a hard threshold.
 
-**High-frequency band mean absolute error (`hfmae`):** Mean absolute log-magnitude error in the 13–19 kHz transition band specifically — the region where MP3/AAC encoders typically apply their rolloff. This is the primary signal for fine-tuning runs targeting a specific lossy-encoder artifact, since it isolates error in exactly the band the model is being trained to reconstruct.
+**High-frequency band mean absolute error (`hfmae`):** Mean absolute log-magnitude error in the 13–19 kHz transition band specifically — the region where MP3/AAC encoders typically apply their rolloff. This is the primary signal for fine-tuning runs targeting a specific lossy-encoder artifact, since it isolates error in exactly the band the model is being trained to reconstruct. Lower is better.
 
-All four metrics appear together in the console after each val run, ordered by relevance rather than computation order — `msstft`, `sfr`, `hfmae` first, `sisdr` last:
+**SDR (Signal-to-Distortion Ratio):** Cheaper than SI-SDR and less noisy; included as a secondary signal and 5% tiebreaker in RankBadger. Lower is better.
 
-```
-[val] msstft=0.3421  sfr=0.9912  hfmae=0.6134  sisdr=-25.341  (42.3s)
-```
+All five metrics appear together in the console after each val run, ordered by perceptual relevance:
 
-Checkpoint selection for the Lightning `ModelCheckpoint` callback still monitors `val_loss` (sisdr) since it needs a single scalar to trigger saves. Checkpoint *ranking* — the `[N]-` prefix used to identify the best run — is a separate step, see "Weighted checkpoint ranking" below. SI-SDR is noisy and architecture-inherent (some variance is expected regardless of model quality), so it's treated as a minor signal rather than the primary one for judging checkpoint quality.
+[val] msstft=0.3421 sfr=0.9912 hfmae=0.6134 sdr=0.052 sisdr=-25.341 (42.3s)
+
+---
+
+## Lessons Learned — Config Advice
+
+Empirical testing across multiple runs revealed several config-setting principles that are now reflected in the default configs and README:
+
+| Setting | Recommended Value |
+|---------|-------------------|
+| `n_layers_to_freeze` | `4` for synthetic/noisy degradation; `0` for clean/consistent (real iTunes MP3s) |
+| `noise.enabled` | `false` for synthetic/noisy degradation; `true` for clean/consistent degradation |
+| `batch_size` | `1` for synthetic/noisy; `2` for clean/consistent (with `grad_accum_steps: 2` for effective batch 4) |
+| `tf32` | `false` for all GAN training on spectral data |
+| `val_check_interval` | `200-300` for noisy degradation (cleaner metrics); `50-100` for clean degradation |
+| `band_weight_gain` | Start at `0` for baseline; enable at `1.0-1.5` after baseline |
+
+These are now documented in the README "Choosing Your Config" section and reflected in the default `apollo_stfl.yaml` config.
