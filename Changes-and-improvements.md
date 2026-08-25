@@ -106,6 +106,24 @@ Previously, `--conf_dir` would unconditionally overwrite any CLI arguments with 
 
 `overlap_sec` is now validated at startup: must be >= 0 and strictly less than `chunk_sec`, with a clear error message if the constraint is violated.
 
+### In-place MP3→WAV conversion (`_ensure_wav`)
+
+Different applications decode MP3 encoder delay differently — torchaudio, iZotope, DAWs, and ffmpeg can all produce slightly different sample offsets for the same MP3. When building ensembles from the same source, this causes misalignment between outputs that looked like — but was not — a bug in `_spectral_merge` or the chunking logic.
+
+The fix is upstream of all processing: `_ensure_wav` checks whether the input file is non-WAV before `load_audio` reads anything. If so, it decodes in-place to a 32-bit float WAV via ffmpeg (same decoder used by `train.py` for dataset prep), removes the original, and returns the new WAV path. From that point on, every tool in the chain — Apollo, iZotope, DAW — reads from the same decoded WAV with no further decoder ambiguity.
+
+The conversion is permanent and happens once per file. On subsequent runs the file is already WAV and `_ensure_wav` exits immediately. If ffmpeg-python is not installed, it falls back silently to torchaudio's native MP3 loader. Sample rate is baked in at conversion time (`ar=44100`), so the resample branch in `load_audio` never fires for a converted file.
+
+### Short-chunk STFT crash fix
+
+`_spectral_merge` uses a 4096-point FFT with reflect padding. PyTorch's `torch.stft` requires the input length to be at least `n_fft` samples when `center=True` (which pads by `n_fft // 2` on each side). The final chunk of any file is `remainder % hop_length` samples — for most real-world files this is well below 4096. This caused a hard crash on the last chunk with:
+
+```
+RuntimeError: Padding size should be less than the corresponding input dimension
+```
+
+Both `enhanced` and `original` are now zero-padded to `n_fft` before STFT if shorter. `torch.istft` is called with `length=T` (the original pre-pad length), trimming the output back automatically. No audio content is affected — the padding only influences the tail frame of the final chunk, which is silence.
+
 ### Input normalization
 
 Input audio is normalized by peak amplitude before chunked inference and rescaled back after. This matches the normalization applied during training preprocessing and ensures hot MP3 transients that decode above 1.0 are handled correctly rather than being silently clipped. Output is 32-bit float WAV with no integer ceiling.
