@@ -203,7 +203,7 @@ TQDM is disabled. A custom `StepPrinter` callback prints one line per training b
 
 ### Console metric order reflects perceptual relevance
 
-Console output orders metrics by perceptual relevance to the restoration task: `msstft`, `sfr`, `hfmae`, `sdr`, then `sisdr`. SI-SDR is the noisiest and least perceptually meaningful signal, so it's shown last.
+Console output orders metrics by perceptual relevance to the restoration task: `visqol`, `sdr`, `sfr`, then `sisdr`. VISQOL is the primary quality signal; SI-SDR is the noisiest and least perceptually meaningful, so it's shown last.
 
 ### Validation evaluation set is now fixed and stratified
 
@@ -215,7 +215,7 @@ Previously only the restored output was saved. Each val run now saves three file
 
 ### `val_composite` replaces `val_loss` for checkpoint monitoring
 
-Lightning's `ModelCheckpoint` and `EarlyStopping` now monitor `val_composite` (weighted perceptual composite) rather than `val_loss` (sisdr). The composite weights: `msstft=0.40`, `hfmae=0.35`, `sfr=0.15`, `sisdr=0.10`. This ensures checkpoints are saved and early stopping triggers based on perceptual quality, not noisy SI-SDR alone.
+Lightning's `ModelCheckpoint` and `EarlyStopping` now monitor `val_composite` (weighted perceptual composite) rather than `val_loss` (sisdr). The composite weights: `visqol=0.50`, `sdr=0.25`, `sfr=0.15`, `sisdr=0.10`. This ensures checkpoints are saved and early stopping triggers based on perceptual quality, not noisy SI-SDR alone.
 
 ### SDR added to live metrics
 
@@ -231,25 +231,24 @@ Checkpoint filenames are prefixed with `[N]-` by the `RankBadger` callback after
 
 | Metric | Weight |
 |---|---|
-| `msstft` | 0.40 |
-| `hfmae` | 0.30 |
+| `visqol` | 0.50 |
+| `sdr` | 0.25 |
 | `sfr` | 0.15 |
 | `sisdr` | 0.10 |
-| `sdr` | 0.05 |
 
 Each metric is min-max normalized across the current set of checkpoints in the run directory (0 = best in that set, 1 = worst), oriented so lower-is-better after normalization — SI-SDR is inverted since higher raw SI-SDR is the desirable direction. The weighted sum of normalized scores determines rank; rank 1 = lowest composite score. `save_top_k: -1` is enforced so every checkpoint is kept and available for ranking. Runs in a background thread on every save.
 
 ### Checkpoint filename includes all metrics
 
-Filenames now include `val_loss` (sisdr), `val_msstft`, `val_sfr`, `val_hfmae`, and `val_sdr`. `evaluate.py` reads these directly from the filename, avoiding unnecessary model loads for metrics already computed.
+Filenames now include `val_loss` (sisdr), `val_visqol`, `val_sdr`, and `val_sfr`. `evaluate.py` reads these directly from the filename, avoiding unnecessary model loads for metrics already computed. When `target_band_loss_enabled: true`, `val_tbl` is appended as well.
 
 ### Separate offline evaluator (`evaluate.py`)
 
 `test.py` and `eval_checkpoints.py` were removed. `evaluate.py` is a unified TUI screen and standalone CLI tool that:
-- Reads msstft/sfr/hfmae/sdr/sisdr directly from checkpoint filenames
-- Only runs inference for missing metrics
-- Adds VISQOL scoring (requires `pip install pyvisqol`) — cached in `.eval_cache.json`
-- Ranking weights separate from RankBadger: `visqol=0.40, hfmae=0.25, msstft=0.20, sfr=0.10, sdr=0.05`
+- Reads visqol/sdr/sfr/sisdr directly from checkpoint filenames
+- Runs msstft and hfmae offline (these are no longer computed during live training)
+- Adds deeper VISQOL scoring on a larger sample set — cached in `.eval_cache.json`
+- Ranking weights for offline use: `visqol=0.40, hfmae=0.25, msstft=0.20, sfr=0.10, sdr=0.05`
 
 ---
 
@@ -284,9 +283,23 @@ SI-SDR measures mathematical waveform fidelity but has low correlation with perc
 
 **SDR (Signal-to-Distortion Ratio):** Cheaper than SI-SDR and less noisy; included as a secondary signal and 5% tiebreaker in RankBadger. Lower is better.
 
-All five metrics appear together in the console after each val run, ordered by perceptual relevance:
+Four metrics appear in the console after each val run, ordered by perceptual relevance:
 
-[val] msstft=0.3421 sfr=0.9912 hfmae=0.6134 sdr=0.052 sisdr=-25.341 (42.3s)
+[val] visqol=3.821 sdr=10.234 sfr=0.968 sisdr=12.458 (18.8s)
+
+msstft and hfmae are no longer computed live — they run offline in `evaluate.py` where compute cost is less critical. VISQOL replaces them as the primary live perceptual signal.
+
+---
+
+## Tooling
+
+### Dev mode (`--dev` flag)
+
+`apollo.bat --dev` (or `./apollo.sh --dev`) sets the `APOLLO_DEV` environment variable before launching the TUI. When set, the config picker includes `dev/*.yaml` files alongside the standard `configs/*.yaml`. This lets dev-only configs (e.g. experiment configs, reference copies of past runs) live in source control without polluting the main config directory that users see by default.
+
+### Configurable target band loss (`target_band_loss_*`)
+
+An optional per-config band loss metric (`target_band_loss_enabled`, `target_band_loss_lo_hz`, `target_band_loss_hi_hz`) replaces the old hardcoded 13-19kHz `hfmae` metric. When enabled it appears as `tbl=` in the console and checkpoint filenames. Disabled by default — the band range is always dataset-specific and not meaningful as a universal default.
 
 ---
 
@@ -299,8 +312,9 @@ Empirical testing across multiple runs revealed several config-setting principle
 | `n_layers_to_freeze` | `4` for synthetic/noisy degradation; `0` for clean/consistent (real iTunes MP3s) |
 | `noise.enabled` | `false` for synthetic/noisy degradation; `true` for clean/consistent degradation |
 | `batch_size` | `1` for synthetic/noisy; `2` for clean/consistent (with `grad_accum_steps: 2` for effective batch 4) |
-| `tf32` | `false` for all GAN training on spectral data |
+| `tf32` | Ignored on Turing and older (RTX 2000 series); configurable on Ampere+. Disable for GAN training on spectral data. |
 | `val_check_interval` | `200-300` for noisy degradation (cleaner metrics); `50-100` for clean degradation |
 | `band_weight_gain` | Start at `0` for baseline; enable at `1.0-1.5` after baseline |
+| `visqol_fraction` | `1.0` by default; reduce if VISQOL adds too much val time on large val sets |
 
-These are now documented in the README "Choosing Your Config" section and reflected in the default `apollo_stfl.yaml` config.
+These are documented in the README config reference and reflected in the dev stfl configs.
